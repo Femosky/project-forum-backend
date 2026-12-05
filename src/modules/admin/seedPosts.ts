@@ -16,9 +16,14 @@ import { switchLive } from '../posts/live';
 import { createPost } from '../posts/service';
 import { indexNowJob, postPath } from '../seo/jobs';
 import { audit } from '../staff/service';
+import { fetchPublicImage } from '../../lib/linkPreview';
+import { readStoredObject } from '../../lib/storage';
+import { MAX_IMAGE_BYTES, processUpload } from '../images/service';
+import { checkImage } from '../safety/imageCheck';
 
 // Opening threads as seed accounts (is_seed: the launch personas and the site account), which have no password.
-// Text threads only, never replies or votes: replies to real people come from real accounts.
+// Text threads, or picture threads when image_url is given (see seedPicture), never replies or votes: replies to real
+// people come from real accounts.
 //
 // Two ways in: owners and admins from the admin panel (admin/routes.ts), and the daily trending routine with
 // SEED_POST_KEY as a bearer token (/v1/seed-posts, below). The key route is off while the key is unset and opens at
@@ -29,7 +34,39 @@ import { audit } from '../staff/service';
 // seed_comment; and the live switch on those threads, audited as seed_live. On the site account's own live thread
 // those replies show as "Update", since the web labels the author's top-level replies that way.
 
-export const seedPostSchema = z.object({ as: username, community: communityRef, title, body: postBody.default('') });
+// Pictures come only from Wikimedia Commons' file host (freely licensed), over https; the host is checked again
+// after redirects by fetchPublicImage's public-address rule
+const SEED_IMAGE_HOSTS = new Set(['upload.wikimedia.org']);
+const seedImageUrl = z
+    .string()
+    .trim()
+    .max(2048)
+    .refine((value) => {
+        const url = URL.canParse(value) ? new URL(value) : null;
+        return url !== null && url.protocol === 'https:' && !url.port && !url.username && !url.password && SEED_IMAGE_HOSTS.has(url.hostname.toLowerCase());
+    }, 'Pictures must be https links on upload.wikimedia.org');
+
+export const seedPostSchema = z.object({ as: username, community: communityRef, title, body: postBody.default(''), image_url: seedImageUrl.optional() });
+
+// Fetched here, then redrawn and stored like any upload (EXIF dropped, WebP, our storage, refused if explicit). The
+// small copy is checked again like a picture post's: a picture that would hold the post for the admins is refused
+// (seed threads aren't held), and a revealing one adds the mature label.
+async function seedPicture(imageUrl: string, authorId: string) {
+    let picture: Buffer | null = null;
+    try {
+        picture = await fetchPublicImage(imageUrl, MAX_IMAGE_BYTES);
+    } catch {
+        picture = null;
+    }
+    if (!picture) throw badRequest("That picture couldn't be fetched (missing, not a picture, or over 5 MB).", 'image_unavailable');
+    const image = await processUpload(picture, 'post_image', authorId);
+    const small = await readStoredObject([...image.variants].sort((a, b) => a.width - b.width)[0]?.url ?? image.url);
+    const verdict = small ? await checkImage(small, 'post_image') : null;
+    if (verdict?.action === 'refuse' || verdict?.action === 'hold_for_admins') {
+        throw badRequest("This picture can't be posted here.", 'image_refused');
+    }
+    return { image, mature: verdict?.action === 'label_mature' };
+}
 
 const KEY_POSTS_PER_DAY = 10;
 const KEY_COMMENTS_PER_DAY = 30;
@@ -45,21 +82,23 @@ export async function createSeedPost(request: Request, input: z.infer<typeof see
     if (!author?.is_seed || author.status !== 'active') throw badRequest('Pick one of the seed accounts.', 'not_seed_account');
     const community = await findCommunity(input.community);
     if (community.status !== 'active') throw badRequest('That community is not active.', 'community_inactive');
+    const picture = input.image_url ? await seedPicture(input.image_url, author.id) : null;
 
     const post = await createPost({
         communityId: community.id,
         authorId: author.id,
-        type: 'text',
+        type: picture ? 'image' : 'text',
         title: input.title,
         body: input.body,
+        image: picture?.image,
         is_anonymous: false,
-        is_nsfw: community.is_nsfw,
+        is_nsfw: community.is_nsfw || Boolean(picture?.mature),
         held_reason: null,
         shadow_hidden: false,
     });
     const path = postPath(post);
     if (community.visibility === 'public') await indexNowJob.enqueue({ paths: [path] });
-    await audit(request, 'seed_post', { type: 'community', id: community.id }, { as, post_id: post.id, via });
+    await audit(request, 'seed_post', { type: 'community', id: community.id }, { as, post_id: post.id, via, ...(input.image_url ? { image_url: input.image_url } : {}) });
     return { id: post.id, short_id: post.short_id, path };
 }
 

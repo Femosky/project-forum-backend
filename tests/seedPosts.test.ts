@@ -1,9 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import prisma from '../src/prismaConnection';
 import request from 'supertest';
 import app from '../src/app';
 import { env } from '../src/config/env';
 import { createCommunity, signInStaff, signUp } from './helpers';
+
+// Picture fetches look up the host first; Wikimedia's file host resolves to a public address without the network
+vi.mock('node:dns/promises', () => ({ lookup: async () => [{ address: '198.35.26.112', family: 4 }] }));
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
 
 describe('posting as a seed account', () => {
     it('lets owners and admins open a thread as a seed account, and nobody else', async () => {
@@ -112,6 +120,63 @@ describe('posting as a seed account', () => {
 
             const ended = await request(app).put(`/v1/seed-posts/${shortId}/live`).set(auth).send({ live: false });
             expect(ended.body.post.live.is_live).toBe(false);
+        } finally {
+            env.SEED_POST_KEY = saved;
+        }
+    });
+
+    it('opens a picture thread from a Wikimedia image_url, redrawn and stored here', async () => {
+        const alice = await signUp('alice');
+        await createCommunity(alice.agent, 'lounge');
+        await prisma.user.create({ data: { username: 'seed_ada', email: 'seed_ada@seed.invalid', is_seed: true } });
+        const key = 'k'.repeat(40);
+        const auth = { Authorization: `Bearer ${key}` };
+        const photo = await sharp({ create: { width: 1600, height: 900, channels: 3, background: '#3366cc' } })
+            .withExif({ IFD0: { Make: 'SecretPhone' } })
+            .jpeg()
+            .toBuffer();
+        const realFetch = globalThis.fetch;
+        const fetched: string[] = [];
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (!url.startsWith('https://upload.wikimedia.org/')) return realFetch(input, init);
+            fetched.push(url);
+            if (url.endsWith('/missing.jpg')) return new Response('Not found', { status: 404 });
+            return new Response(photo, { status: 200, headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(photo.length) } });
+        });
+        const post = { as: 'seed_ada', community: 'lounge', title: 'Lagos at dusk', body: 'The lagoon from Third Mainland Bridge.' };
+        const wiki = 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Lagos.jpg';
+
+        const saved = env.SEED_POST_KEY;
+        try {
+            env.SEED_POST_KEY = key;
+            // https on Wikimedia's file host only
+            for (const image_url of ['http://upload.wikimedia.org/x.jpg', 'https://example.com/x.jpg', 'https://upload.wikimedia.org.evil.com/x.jpg', 'https://upload.wikimedia.org:8443/x.jpg', 'not a url']) {
+                const refused = await request(app).post('/v1/seed-posts').set(auth).send({ ...post, image_url });
+                expect(refused.status).toBe(400);
+            }
+            const missing = await request(app).post('/v1/seed-posts').set(auth).send({ ...post, image_url: 'https://upload.wikimedia.org/wikipedia/commons/missing.jpg' });
+            expect(missing.body.error.code).toBe('image_unavailable');
+            expect(await prisma.post.count()).toBe(0);
+
+            const created = await request(app).post('/v1/seed-posts').set(auth).send({ ...post, image_url: wiki });
+            expect(created.status).toBe(201);
+            expect(fetched).toContain(wiki);
+            const stored = await prisma.post.findUniqueOrThrow({ where: { id: created.body.post.id } });
+            expect(stored).toMatchObject({ type: 'image', body: post.body, status: 'active' });
+            const image = stored.image as { url: string; width: number; height: number };
+            expect(image).toMatchObject({ width: 1600, height: 900 });
+            expect(image.url).toContain('/img/post_image/');
+            expect(image.url).not.toContain('wikimedia');
+
+            const page = await request(app).get(`/v1/posts/${created.body.post.short_id}`);
+            expect(page.body.post).toMatchObject({ type: 'image', image: { url: image.url } });
+            const audit = await prisma.staffAudit.findFirstOrThrow({ where: { action: 'seed_post' }, orderBy: { created_at: 'desc' } });
+            expect(audit.details).toMatchObject({ image_url: wiki, via: 'key' });
+
+            // Without image_url it's still a text thread
+            const text = await request(app).post('/v1/seed-posts').set(auth).send({ ...post, title: 'Just words' });
+            expect((await prisma.post.findUniqueOrThrow({ where: { id: text.body.post.id } })).type).toBe('text');
         } finally {
             env.SEED_POST_KEY = saved;
         }
