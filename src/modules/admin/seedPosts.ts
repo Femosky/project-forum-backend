@@ -20,6 +20,7 @@ import { fetchPublicImage } from '../../lib/linkPreview';
 import { readStoredObject } from '../../lib/storage';
 import { MAX_IMAGE_BYTES, processUpload } from '../images/service';
 import { checkImage } from '../safety/imageCheck';
+import { socialMediaUpload } from '../social/media';
 
 // Opening threads as seed accounts (is_seed: the launch personas and the site account), which have no password.
 // Text threads, or picture threads when image_url is given (see seedPicture), never replies or votes: replies to real
@@ -118,6 +119,9 @@ seedPostKeyRoutes.use((request, _response, next) => {
     if (!keyMatches(request.get('authorization'))) return next(unauthorized('A valid posting key is needed.', 'invalid_key'));
     next();
 });
+
+// The brand's own videos and slides for TikTok, Instagram and X (social/media.ts)
+seedPostKeyRoutes.use('/social-media', socialMediaUpload);
 
 seedPostKeyRoutes.get('/accounts', async (_request, response) => {
     response.json({ accounts: await seedAccounts() });
